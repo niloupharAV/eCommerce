@@ -1,98 +1,171 @@
-<p align="center">
-  <a href="http://nestjs.com/" target="blank"><img src="https://nestjs.com/img/logo-small.svg" width="120" alt="Nest Logo" /></a>
-</p>
+==============================||
+Architecture Overview
+==============================||
+This system is designed using Domain-Driven Design principles with clear bounded contexts:
+- Product
+- Order
+- Payment
+- Wallet
+Each context is isolated and communicates through domain events, enabling loose coupling and extensibility.
 
-[circleci-image]: https://img.shields.io/circleci/build/github/nestjs/nest/master?token=abc123def456
-[circleci-url]: https://circleci.com/gh/nestjs/nest
+==============================||
+Payment Strategy
+==============================||
+Paying an order via external providers is fundamentally different from paying via the internal wallet.
+There are generally two approaches:
 
-  <p align="center">A progressive <a href="http://nodejs.org" target="_blank">Node.js</a> framework for building efficient and scalable server-side applications.</p>
-    <p align="center">
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/v/@nestjs/core.svg" alt="NPM Version" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/l/@nestjs/core.svg" alt="Package License" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/dm/@nestjs/common.svg" alt="NPM Downloads" /></a>
-<a href="https://circleci.com/gh/nestjs/nest" target="_blank"><img src="https://img.shields.io/circleci/build/github/nestjs/nest/master" alt="CircleCI" /></a>
-<a href="https://discord.gg/G7Qnnhy" target="_blank"><img src="https://img.shields.io/badge/discord-online-brightgreen.svg" alt="Discord"/></a>
-<a href="https://opencollective.com/nest#backer" target="_blank"><img src="https://opencollective.com/nest/backers/badge.svg" alt="Backers on Open Collective" /></a>
-<a href="https://opencollective.com/nest#sponsor" target="_blank"><img src="https://opencollective.com/nest/sponsors/badge.svg" alt="Sponsors on Open Collective" /></a>
-  <a href="https://paypal.me/kamilmysliwiec" target="_blank"><img src="https://img.shields.io/badge/Donate-PayPal-ff3f59.svg" alt="Donate us"/></a>
-    <a href="https://opencollective.com/nest#sponsor"  target="_blank"><img src="https://img.shields.io/badge/Support%20us-Open%20Collective-41B883.svg" alt="Support us"></a>
-  <a href="https://twitter.com/nestframework" target="_blank"><img src="https://img.shields.io/twitter/follow/nestframework.svg?style=social&label=Follow" alt="Follow us on Twitter"></a>
-</p>
-  <!--[![Backers on Open Collective](https://opencollective.com/nest/backers/badge.svg)](https://opencollective.com/nest#backer)
-  [![Sponsors on Open Collective](https://opencollective.com/nest/sponsors/badge.svg)](https://opencollective.com/nest#sponsor)-->
+1) Charge the wallet via external providers, then pay orders using the wallet
+2) Pay orders directly using external providers
 
-## Description
+NOTICE: Supporting split payments (wallet + providers) introduces significant complexity in:
+- Business logic
+- Concurrency handling
+- Partial failure scenarios
 
-[Nest](https://github.com/nestjs/nest) framework TypeScript starter repository.
+<< To keep the system reliable and maintainable, I chose a single-source payment strategy per attempt >>
 
-## Project setup
 
-```bash
-$ npm install
-```
+==============================||
+Order & Payment Flow
+==============================||
+1. Order Creation
+The Order context creates an order with status: PENDING
+It publishes an OrderCreated event
 
-## Compile and run the project
+2. Wallet Payment Attempt
+The Wallet context subscribes to OrderCreated
 
-```bash
-# development
-$ npm run start
+It attempts to pay the order using the wallet balance
+*** If wallet balance is sufficient:
+	Deduct balance using a database transaction
+	Publish:
+	OrderPaid {
+      	  commit: true,
+  	  source: WALLET,
+  	  reference: orderId
+	}
 
-# watch mode
-$ npm run start:dev
 
-# production mode
-$ npm run start:prod
-```
+*** If wallet balance is insufficient:
+	Publish:
+	OrderPaid {
+	  commit: false,
+	  source: WALLET
+	}
+	
+	
+3. Order Reaction
+The Order context subscribes to OrderPaidEvent
 
-## Run tests
+Condition	                   |	Action
+-----------------------------------+-------------------------
+commit = true && source = wallet   |	Mark order as PAID
+commit = false && source = wallet  |	Move order to PROCESSING
 
-```bash
-# unit tests
-$ npm run test
 
-# e2e tests
-$ npm run test:e2e
+4. External Payment Flow
+The Payment context subscribes to failed wallet payments
+It starts the provider-based payment flow
 
-# test coverage
-$ npm run test:cov
-```
 
-## Deployment
+==============================||
+Provider Architecture
+==============================||
 
-When you're ready to deploy your NestJS application to production, there are some key steps you can take to ensure it runs as efficiently as possible. Check out the [deployment documentation](https://docs.nestjs.com/deployment) for more information.
+The payment system is designed to be extensible via abstraction.
 
-If you are looking for a cloud-based platform to deploy your NestJS application, check out [Mau](https://mau.nestjs.com), our official platform for deploying NestJS applications on AWS. Mau makes deployment straightforward and fast, requiring just a few simple steps:
+A port (interface) is defined in the Payment context
+Each provider implements this interface in the infrastructure layer
+This follows the Adapter pattern
 
-```bash
-$ npm install -g @nestjs/mau
-$ mau deploy
-```
+Adding a new provider:
+Implement the interface
+Register it in the infrastructure layer
+<<No changes required in core logic>>
 
-With Mau, you can deploy your application in just a few clicks, allowing you to focus on building features rather than managing infrastructure.
 
-## Resources
+==============================||
+Provider Selection Strategy
+==============================||
 
-Check out a few resources that may come in handy when working with NestJS:
+Providers are resolved via a factory
+Sorted by priority
+Executed sequentially
+Flow:
+Try provider with highest priority
+	If success ------------------------> emit success event
+	If failure ------------------------> try next provider
+	If unknown (e.g. timeout) ---------> stop retry chain
+	If all fail -----------------------> emit failure event
 
-- Visit the [NestJS Documentation](https://docs.nestjs.com) to learn more about the framework.
-- For questions and support, please visit our [Discord channel](https://discord.gg/G7Qnnhy).
-- To dive deeper and get more hands-on experience, check out our official video [courses](https://courses.nestjs.com/).
-- Deploy your application to AWS with the help of [NestJS Mau](https://mau.nestjs.com) in just a few clicks.
-- Visualize your application graph and interact with the NestJS application in real-time using [NestJS Devtools](https://devtools.nestjs.com).
-- Need help with your project (part-time to full-time)? Check out our official [enterprise support](https://enterprise.nestjs.com).
-- To stay in the loop and get updates, follow us on [X](https://x.com/nestframework) and [LinkedIn](https://linkedin.com/company/nestjs).
-- Looking for a job, or have a job to offer? Check out our official [Jobs board](https://jobs.nestjs.com).
+Event Handling
+*** Success:
+	emit OrderPaid {
+	  commit: true,
+	  source: provider,
+	  reference: orderId
+	}
 
-## Support
 
-Nest is an MIT-licensed open source project. It can grow thanks to the sponsors and support by the amazing backers. If you'd like to join them, please [read more here](https://docs.nestjs.com/support).
+*** Unknown (e.g. network failure):
+		Do not proceed to next provider and Wait for reconciliation
 
-## Stay in touch
+*** Final Failure:
+	OrderPaid {
+	  commit: false,
+	  source: PROVIDER
+	}
+	
+The Order context subscribes to OrderPaidEvent
 
-- Author - [Kamil Myśliwiec](https://twitter.com/kammysliwiec)
-- Website - [https://nestjs.com](https://nestjs.com/)
-- Twitter - [@nestframework](https://twitter.com/nestframework)
+Condition	                   |	Action
+-----------------------------------+-------------------------
+commit = true && source = provider |	Mark order as PAID
+commit = false && source = provider|	Move order to FAILED
 
-## License
 
-Nest is [MIT licensed](https://github.com/nestjs/nest/blob/master/LICENSE).
+
+==============================||
+Background Workers
+==============================||
+
+Two background workers ensure consistency:
+
+1. Order Reconciliation Worker
+Handles orders stuck in:
+- PROCESSING
+- INITIATED
+
+Action:
+Re-check payment status from Wallet and Payment systems
+
+
+2. Payment Reconciliation Worker
+Handles payments in UNKNOWN state
+
+Action:
+Calls provider.inquiry() to determine final status
+
+
+==============================||
+Idempotency & Consistency
+==============================||
+
+To prevent double spending and ensure idempotency, unique constraints are enforced:
+
+Wallet
+wallet_transactions.reference = orderId (UNIQUE) -----> Each order can be paid from wallet at most once
+
+Payment Providers
+payments.reference = orderId (UNIQUE) -----> Each order can be paid via providers at most once
+
+==============================||
+Key Design Decisions
+==============================||
+
+- Event-driven communication between bounded contexts
+- No direct coupling between domains
+- Transaction safety using database-level guarantees
+- Provider extensibility via ports/adapters
+- Idempotency enforced at database level
+- Background reconciliation for eventual consistency
